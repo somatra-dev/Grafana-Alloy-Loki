@@ -1,0 +1,245 @@
+// Grafana Alloy Configuration for Log Collection
+// Best practices: Structured logging with labels for efficient querying
+
+// ============================================
+// LOCAL FILE LOG COLLECTION (for containerized apps)
+// ============================================
+
+// Discover log files from Spring Boot services
+local.file_match "spring_logs" {
+  path_targets = [
+    {"__path__" = "/home/oogway/Documents/Spring Microservice/Observability & Monitoring/Grafana Alloy&Loki/order-service/logs/*.log", "job" = "spring-boot", "service" = "order-service", "environment" = "development"},
+    {"__path__" = "/home/oogway/Documents/Spring Microservice/Observability & Monitoring/Grafana Alloy&Loki/product-service/logs/*.log", "job" = "spring-boot", "service" = "product-service", "environment" = "development"},
+  ]
+}
+
+// Read and process Spring Boot log files
+loki.source.file "spring_files" {
+  targets    = local.file_match.spring_logs.targets
+  forward_to = [loki.process.spring_pipeline.receiver]
+}
+
+// ============================================
+// DOCKER LOG COLLECTION
+// ============================================
+
+// Discover Docker containers and collect their logs
+discovery.docker "containers" {
+  host = "unix:///var/run/docker.sock"
+}
+
+// Relabel Docker container labels to Loki labels
+discovery.relabel "docker_containers" {
+  targets = discovery.docker.containers.targets
+
+  // Keep container name as label
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+
+  // Keep image name as label
+  rule {
+    source_labels = ["__meta_docker_container_image"]
+    target_label  = "image"
+  }
+
+  // Add environment label
+  rule {
+    source_labels = ["__meta_docker_container_label_environment"]
+    target_label  = "environment"
+  }
+}
+
+// Collect logs from Docker containers
+loki.source.docker "docker_logs" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.docker_containers.output
+  forward_to = [loki.process.docker_pipeline.receiver]
+}
+
+// ============================================
+// JOURNAL LOG COLLECTION (System logs)
+// ============================================
+
+loki.source.journal "systemd" {
+  forward_to = [loki.process.journal_pipeline.receiver]
+  labels     = {
+    job = "systemd-journal",
+  }
+}
+
+// ============================================
+// LOG PROCESSING PIPELINES
+// ============================================
+
+// Process Spring Boot logs - Parse structured log format
+loki.process "spring_pipeline" {
+  forward_to = [loki.write.loki.receiver]
+
+  // Parse Spring Boot log pattern: timestamp level [service,trace,span] class - message
+  stage.regex {
+    expression = "^(?P<timestamp>\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}:\\d{2}\\.?\\d*)\\s+(?P<level>\\w+)\\s+\\[(?P<service>[^,]*),(?P<trace_id>[^,]*),(?P<span_id>[^\\]]*)\\]\\s+(?P<logger>[^\\s]+)\\s*[-:]?\\s*(?P<message>.*)$"
+  }
+
+  // Extract labels from parsed fields
+  stage.labels {
+    values = {
+      level    = "",
+      service  = "",
+      trace_id = "",
+      span_id  = "",
+      logger   = "",
+    }
+  }
+
+  // Set timestamp from log entry
+  stage.timestamp {
+    source = "timestamp"
+    format = "2006-01-02T15:04:05.000"
+    fallback_formats = ["2006-01-02 15:04:05.000", "2006-01-02T15:04:05", "2006-01-02 15:04:05"]
+  }
+
+  // Add static labels
+  stage.static_labels {
+    values = {
+      source = "spring-boot",
+    }
+  }
+}
+
+// Process Docker container logs
+loki.process "docker_pipeline" {
+  forward_to = [loki.write.loki.receiver]
+
+  // Try to parse JSON logs first (common for containerized apps)
+  stage.json {
+    expressions = {
+      timestamp = "timestamp",
+      level     = "level",
+      message   = "message",
+      logger    = "logger",
+      service   = "service",
+      trace_id  = "trace_id",
+      span_id   = "span_id",
+    }
+  }
+
+  // Extract labels
+  stage.labels {
+    values = {
+      level   = "",
+      service = "",
+      logger  = "",
+    }
+  }
+
+  // Fallback regex for Spring Boot console output
+  stage.regex {
+    expression = "^(?P<timestamp>\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}:\\d{2}\\.?\\d*)\\s+(?P<level>\\w+)\\s+\\[(?P<service>[^,]*),(?P<trace_id>[^,]*),(?P<span_id>[^\\]]*)\\]"
+  }
+
+  // Extract additional labels from regex
+  stage.labels {
+    values = {
+      level    = "",
+      service  = "",
+      trace_id = "",
+      span_id  = "",
+    }
+  }
+
+  // Add static labels
+  stage.static_labels {
+    values = {
+      source = "docker",
+    }
+  }
+}
+
+// Process systemd journal logs
+loki.process "journal_pipeline" {
+  forward_to = [loki.write.loki.receiver]
+
+  // Extract systemd unit as service label
+  stage.labels {
+    values = {
+      unit = "_SYSTEMD_UNIT",
+    }
+  }
+
+  // Add static labels
+  stage.static_labels {
+    values = {
+      source = "journal",
+    }
+  }
+}
+
+// ============================================
+// PUSH API FOR APPLICATION LOGS
+// ============================================
+
+// Loki push API endpoint - applications can send logs directly via HTTP
+loki.source.api "push_api" {
+  http {
+    listen_address = "0.0.0.0"
+    listen_port    = 9999
+  }
+  forward_to = [loki.process.api_pipeline.receiver]
+}
+
+// Process logs received via push API
+loki.process "api_pipeline" {
+  forward_to = [loki.write.loki.receiver]
+
+  // Try JSON parsing
+  stage.json {
+    expressions = {
+      level     = "level",
+      message   = "message",
+      logger    = "logger",
+      service   = "service",
+      trace_id  = "traceId",
+      span_id   = "spanId",
+      timestamp = "\"@timestamp\"",
+    }
+  }
+
+  // Extract labels
+  stage.labels {
+    values = {
+      level   = "",
+      service = "",
+      logger  = "",
+    }
+  }
+
+  // Add source label
+  stage.static_labels {
+    values = {
+      source = "push-api",
+    }
+  }
+}
+
+// ============================================
+// LOKI OUTPUT
+// ============================================
+
+// Write logs to Loki
+loki.write "loki" {
+  endpoint {
+    url = "http://localhost:3100/loki/api/v1/push"
+
+    // Retry configuration
+    retry_on_http_429 = true
+  }
+
+  external_labels = {
+    cluster     = "local",
+    environment = "development",
+  }
+}
+

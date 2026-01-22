@@ -1,0 +1,20 @@
+apiVersion: 1
+
+datasources:
+  # Loki - Logs Data Source
+  - name: Loki
+    type: loki
+    uid: loki
+    access: proxy
+    url: http://localhost:3100
+    isDefault: true
+    editable: true
+    jsonData:
+      maxLines: 1000
+      derivedFields:
+        # Extract trace_id for correlation
+        - name: "TraceID"
+          matcherRegex: "trace_id=([a-fA-F0-9]+)"
+          url: ""
+          datasourceUid: ""
+          urlDisplayLabel: "View Trace"
